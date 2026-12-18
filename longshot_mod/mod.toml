@@ -1,0 +1,13 @@
+id = "yewolf1/ootccr"
+name = "OOTCCR"
+version = "0.19.0"
+license = "MIT"
+api = "0.1"
+runtime = "js"
+entry = "src/main.ts"
+content = "src/content.ts"
+permissions = ["state.read", "state.write", "items.read", "items.grant", "storage", "input.write", "actors.read", "actors.write", "actors.spawn", "actors.animate", "content.add"]
+multiplayer = "host"
+
+[game]
+builds = ["*"]

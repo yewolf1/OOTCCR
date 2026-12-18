@@ -1,0 +1,18 @@
+{
+  "profiles": [
+    {
+      "name": "Longshot v4.1.0 (Windows)",
+      "process_name": "longshot-game.exe",
+      "version": "v4.1.0",
+      "source_commit": "4f722ba1",
+      "mods_api": "0.1"
+    },
+    {
+      "name": "Longshot nightly 1542 (Windows)",
+      "process_name": "longshot-game.exe",
+      "version": "nightly-1542-8517336a",
+      "source_commit": "013328bf",
+      "mods_api": "0.1"
+    }
+  ]
+}

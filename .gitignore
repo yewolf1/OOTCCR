@@ -9,6 +9,13 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+/.archives/
+/OOTCC-PASSATION.md
+/.ootccr-release-*.tmp
+*.exe
+*.nup
+*.nsp
+*.sav
 develop-eggs/
 dist/
 downloads/
@@ -31,6 +38,7 @@ MANIFEST
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+!OOTCCR.spec
 
 # Installer logs
 pip-log.txt
@@ -221,3 +229,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Personal OOTCCR settings and Twitch credentials
+twitch_config.json
+twitch_tokens.json
+desktop.json
+/longshot_mod/request.json
+/longshot_mod/request.lock
+/longshot_mod/.request-*.tmp
+/longshot_mod/heart-host.json
+/longshot_mod/.sword-*.request
