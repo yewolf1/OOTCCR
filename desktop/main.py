@@ -14,6 +14,7 @@ from adapter.longshot_bridge import LongshotBridge
 from app import ROOT, apply_game_effect, apply_redeem, describe_redeem
 from desktop.files import LOCAL_DATA, builder_version, find_builder, install_mod
 from desktop.layout import GREEN, GREEN_HOVER, RED, RED_HOVER, REWARD_TEST_CHOICES, build_layout
+from desktop.randomizer import randomizer_launch
 from desktop.settings import SettingsWindow
 from desktop.text import catalog_label, translate
 from twitch.client import TwitchBridgeClient
@@ -70,6 +71,7 @@ class DesktopWindow(ctk.CTk):
         self.events = SimpleQueue()
         self.client: TwitchBridgeClient | None = None
         self.launching = False
+        self.active_bridge: LongshotBridge | None = None
         self.testing = False
         self.settings_path = data / "desktop.json"
         self.twitch_config = self.store.load_config()
@@ -206,6 +208,7 @@ class DesktopWindow(ctk.CTk):
         connected = bool(self.client and self.client.is_running)
         has_builder = bool(self.builder.get())
         self.launch_button.configure(state="normal" if has_builder and not self.launching else "disabled")
+        self.randomizer_button.configure(state="normal" if has_builder and not self.launching else "disabled")
         effect_state = "normal" if has_builder and not self.testing else "disabled"
         for button in (*self.effect_buttons, self.test_button):
             if button.cget("state") != effect_state:
@@ -241,21 +244,35 @@ class DesktopWindow(ctk.CTk):
             self._refresh_buttons()
 
     def _bridge(self) -> LongshotBridge:
-        return LongshotBridge(self.resources, Path(self.builder.get()), mod_dir=self.mod_dir)
+        return self.active_bridge or LongshotBridge(self.resources, Path(self.builder.get()), mod_dir=self.mod_dir)
 
-    def _launch(self) -> None:
-        bridge = self._bridge()
+    def _launch(self, *, randomizer: bool = False) -> None:
+        if self.launching:
+            return
+        builder = Path(self.builder.get())
+        profile = None
+        if randomizer:
+            try:
+                builder, profile = randomizer_launch(LOCAL_DATA, builder)
+                if not any(row.version == builder_version(builder) for row in self._bridge().profiles.profiles):
+                    raise ValueError("La version Longshot du profil Randomizer est incompatible avec OOTCCR.")
+            except (OSError, ValueError) as error:
+                self.game_message.show(str(error))
+                return
+        bridge = LongshotBridge(self.resources, builder, profile, mod_dir=self.mod_dir, use_native_sword=not randomizer)
+        self.active_bridge = bridge
         log_path = self.data / "longshot-launch.log"
         self.launching = True
         self.game_status.show("Démarrage…")
-        self.game_message.show("Accepte les permissions du mod si Longshot te les demande.")
+        self.game_message.show("Si Longshot demande les permissions du mod, accepte-les, puis ferme et relance le jeu dans le même mode.")
         self._refresh_buttons()
         self._log(self.game_message.get())
 
         def run() -> None:
             try:
                 with log_path.open("w", encoding="utf-8") as log:
-                    process = bridge.start(log=log, on_content_deferred=lambda: self.events.put(("content_deferred", None)))
+                    process = bridge.start(log=log,
+                                           on_content_deferred=lambda: self.events.put(("content_deferred", None)))
                     self.events.put(("game_started", None))
                     self.events.put(("game_stopped", process.wait()))
             except (OSError, ValueError) as error:
@@ -309,12 +326,12 @@ class DesktopWindow(ctk.CTk):
         except OSError as error:
             messagebox.showerror(self.tr("Réglages Twitch"), str(error), parent=self)
             return
-        bridge = self._bridge()
+        bridge = LongshotBridge(self.resources, Path(self.builder.get()), mod_dir=self.mod_dir)
         config = self.twitch_config
 
         def on_redeem(title: str, user_input: str, viewer: str) -> None:
             event = describe_redeem(self.twitch_config["rewards"], title, user_input, viewer)
-            self.events.put(("reward", apply_redeem(event, bridge)))
+            self.events.put(("reward", apply_redeem(event, self.active_bridge or bridge)))
 
         self.client = TwitchBridgeClient(
             config_loader=lambda: config, tokens_loader=self.store.load_tokens, tokens_saver=self.store.save_tokens,
@@ -405,6 +422,7 @@ class DesktopWindow(ctk.CTk):
                 self._log(self.tr(message))
             elif event in ("game_error", "game_stopped"):
                 self.launching = False
+                self.active_bridge = None
                 self.game_status.show("Jeu fermé" if value == 0 else "Échec du lancement")
                 if value != 0:
                     self.game_message.show("Échec du lancement. Consulte le journal.")

@@ -4,6 +4,12 @@ from desktop.catalog_text import CATALOG_EN, CATALOG_FR
 
 
 EN = {
+    "Longshot classique": "Standard Longshot",
+    "Installe d’abord une seed Longshot dans Zelda Randomizer.": "Install a Longshot seed in Zelda Randomizer first.",
+    "Installe la seed dans le profil Longshot Randomizer depuis Zelda Randomizer.": "Install the seed in the Longshot Randomizer profile using Zelda Randomizer.",
+    "La version Longshot du profil Randomizer est introuvable.": "The Randomizer profile’s Longshot version was not found.",
+    "La version Longshot du profil Randomizer est incompatible avec OOTCCR.": "The Randomizer profile’s Longshot version is incompatible with OOTCCR.",
+    "Lance une fois le .bat de Zelda Randomizer pour créer son profil Longshot.": "Run the Zelda Randomizer .bat once to create its Longshot profile.",
     "Configuration": "Settings",
     "Statut": "Status",
     "Exécutable": "Executable",
@@ -107,7 +113,7 @@ EN = {
     "Réglages Longshot": "Longshot settings",
     "Sélectionne Longshot.exe dans le dossier d’une version installée.": "Select Longshot.exe in an installed version folder.",
     "Démarrage…": "Starting…",
-    "Accepte les permissions du mod si Longshot te les demande.": "Allow the mod permissions if Longshot prompts you.",
+    "Si Longshot demande les permissions du mod, accepte-les, puis ferme et relance le jeu dans le même mode.": "If Longshot prompts for mod permissions, allow them, then close and relaunch the game in the same mode.",
     "Choisir le fichier twitch_config.json d’OOTCC": "Choose the OOTCC twitch_config.json file",
     "Configuration Twitch": "Twitch settings",
     "Ce fichier ne contient pas les réglages Twitch attendus.": "This file does not contain the expected Twitch settings.",

@@ -24,6 +24,7 @@ LOG = logging.getLogger(__name__)
 class LongshotBridge:
     def __init__(
         self, root: Path, builder: Path, profile_dir: Path | None = None, *, mod_dir: Path | None = None,
+        use_native_sword: bool = True,
     ) -> None:
         builder = builder.resolve()
         self.profile_dir = profile_dir or builder.parents[2] / "profiles" / "default"
@@ -31,7 +32,7 @@ class LongshotBridge:
         self.mod_dir = mod_dir or root / "longshot_mod"
         native = builder.parent / NATIVE_STABLE_DIR
         animations = native / "romfs" / "AS" / "Player_Child.root.asb.zs"
-        if (builder_version(builder) == STABLE and builder_version(native / "Longshot.exe") == STABLE
+        if (use_native_sword and builder_version(builder) == STABLE and builder_version(native / "Longshot.exe") == STABLE
                 and animations.is_file()
                 and (native / "builds" / "default" / "longshot-game.exe").is_file()):
             self.builder = native / "Longshot.exe"

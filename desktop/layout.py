@@ -156,13 +156,17 @@ def build_layout(window: DesktopWindow) -> None:
     header.grid(row=0, column=0, sticky="ew", padx=18, pady=(18, 12))
     header.grid_columnconfigure(0, weight=1)
     _heading(header, "OOT Chaotic Controller · Longshot", 27).grid(row=0, column=0, padx=20, pady=14, sticky="w")
-    window.launch_button = ctk.CTkButton(header, text=window.tr("Lancer Longshot"), command=window._launch, width=150)
+    window.launch_button = ctk.CTkButton(header, text=window.tr("Longshot classique"), command=window._launch, width=130)
     window.launch_button.grid(row=0, column=1, padx=(8, 10), pady=12)
+    window.randomizer_button = ctk.CTkButton(
+        header, text="Randomizer", command=lambda: window._launch(randomizer=True), width=105,
+    )
+    window.randomizer_button.grid(row=0, column=2, padx=(0, 10), pady=12)
     heal = ctk.CTkButton(header, text=window.tr("Vie pleine"), width=112, command=lambda: window._run_manual("Heart Fill", "full"))
-    heal.grid(row=0, column=2, padx=(0, 10), pady=12)
+    heal.grid(row=0, column=3, padx=(0, 10), pady=12)
     window.effect_buttons.append(heal)
     ctk.CTkButton(header, text=window.tr("Configuration"), width=112, command=window._open_settings).grid(
-        row=0, column=3, padx=(0, 18), pady=12,
+        row=0, column=4, padx=(0, 18), pady=12,
     )
 
     body = ctk.CTkFrame(window, fg_color="transparent")

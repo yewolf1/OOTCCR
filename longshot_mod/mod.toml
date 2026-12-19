@@ -1,6 +1,7 @@
 id = "yewolf1/ootccr"
 name = "OOTCCR"
-version = "0.19.0"
+version = "1.1.0"
+description = "Après avoir accordé les autorisations du mod, ferme complètement Longshot et relance-le depuis OOTCCR. After granting mod permissions, close Longshot completely and launch it again from OOTCCR."
 license = "MIT"
 api = "0.1"
 runtime = "js"
