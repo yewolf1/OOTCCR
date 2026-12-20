@@ -1,7 +1,11 @@
 import actors from "longshot/actors";
 import game from "longshot/game";
 import player from "longshot/player";
-import { after, now } from "longshot/time";
+import storage from "longshot/storage";
+import { after } from "longshot/time";
+import { shouldRetry } from "./action-retry.ts";
+import { advanceSpawnBatch } from "./spawn-batch.ts";
+import { spawnActor } from "./spawn-actor.ts";
 import { startCuccoRaid } from "./cucco-raid.ts";
 import type { Result } from "./health.ts";
 import { stableHost } from "./stable-host.ts";
@@ -19,6 +23,23 @@ const DARK_LINK_ROOM_FLAG = "WaterTemple_IsPlayerInDarkLinkRoom";
 const DARK_LINK_START_TIMEOUT = 5_000;
 const RANDOM_ENEMIES = [...Object.keys(enemies), "darklink"];
 let startingDuel = false;
+let saveGeneration = 0;
+storage.save.loaded.on(() => { saveGeneration++; });
+const randomChoices = new Map<string, string>();
+const batches = new Map<string, { map: string | null; generation: number; completed: Set<number> }>();
+
+async function spawnBatch(id: string, count: number, spawn: (index: number) => Promise<boolean>): Promise<Result> {
+    const map = game.state().map;
+    let batch = batches.get(id);
+    if (!batch) {
+        batch = { map, generation: saveGeneration, completed: new Set() };
+        batches.set(id, batch);
+    }
+    if (batch.map !== map || batch.generation !== saveGeneration) {
+        return { status: "partial", before: count, after: batch.completed.size };
+    }
+    return advanceSpawnBatch(batch.completed, count, spawn);
+}
 
 const wait = () => new Promise<void>(resolve => after(0.1, resolve));
 
@@ -38,16 +59,24 @@ async function spawnDarkLink(position: { x: number; y: number; z: number }, yaw:
     try {
         if (insideRoom === 0) {
             // Dark Link reads this encounter flag when acquiring Link. The duel continues after it clears.
-            if (!game.flags.set(DARK_LINK_ROOM_FLAG, 1)) return { status: "refused" };
+            if (!game.flags.set(DARK_LINK_ROOM_FLAG, 1)) {
+                return { status: "unavailable", reason: "write_not_accepted" };
+            }
             setRoomFlag = true;
             await wait();
             if (game.state().map !== map || game.state().mode !== "play") return { status: "unavailable" };
         }
-        key = await actors.spawn({ type: ":ChallengingDarkLink", position, rotation: { yaw, pitch: 0, roll: 0 } });
-        if (!key) return { status: "refused" };
+        key = await spawnActor({ type: ":ChallengingDarkLink", position, rotation: { yaw, pitch: 0, roll: 0 } });
+        if (!key) return { status: "refused", retry: true };
 
-        const deadline = now() + DARK_LINK_START_TIMEOUT;
-        while (game.state().map === map && now() < deadline) {
+        let remaining = DARK_LINK_START_TIMEOUT / 100;
+        while (game.state().map === map && remaining > 0) {
+            if (game.state().mode !== "play") {
+                if (game.state().mode === "title") break;
+                await wait();
+                continue;
+            }
+            remaining--;
             const boss = actors.list({ key, limit: 1 })[0];
             if (!boss) break;
             if (boss.behaviour === "Drawn" || boss.behaviour?.startsWith("LockOn")) {
@@ -110,20 +139,31 @@ function enemyPlacement(enemy: EnemySpawn, position: Position, yaw: number) {
     });
 }
 
-async function spawnEnemies(enemy: EnemySpawn, position: Position, yaw: number): Promise<Result> {
-    const spawned = await Promise.allSettled(enemyPlacement(enemy, position, yaw).map(async (placement) =>
-        actors.spawn({ type: enemy.actor, ...placement })
-    ));
-    const count = spawned.filter(result => result.status === "fulfilled" && result.value).length;
-    return {
-        status: count === enemy.count ? "applied" : count > 0 ? "partial" : "refused",
-        before: enemy.count,
-        after: count,
-    };
+async function spawnEnemies(id: string, enemy: EnemySpawn, position: Position, yaw: number): Promise<Result> {
+    const placements = enemyPlacement(enemy, position, yaw);
+    return spawnBatch(id, enemy.count, async index => !!await actors.spawn({ type: enemy.actor, ...placements[index] }));
 }
 
-export async function specialSpawn(choice: string | undefined): Promise<Result> {
-    if (choice === "random") choice = RANDOM_ENEMIES[Math.floor(Math.random() * RANDOM_ENEMIES.length)];
+export async function specialSpawn(choice: string | undefined, id: string): Promise<Result> {
+    if (choice === "random") {
+        if (!randomChoices.has(id)) randomChoices.set(id, RANDOM_ENEMIES[Math.floor(Math.random() * RANDOM_ENEMIES.length)]);
+        choice = randomChoices.get(id);
+    }
+    try {
+        const result = await spawnChoice(choice, id);
+        if (!shouldRetry(result)) {
+            randomChoices.delete(id);
+            batches.delete(id);
+        }
+        return result;
+    } catch (error) {
+        randomChoices.delete(id);
+        batches.delete(id);
+        throw error;
+    }
+}
+
+async function spawnChoice(choice: string | undefined, id: string): Promise<Result> {
     if (stableHost?.contentDeferred && (choice === "cucco" || choice === "explosion" || choice === "darklink")) {
         return { status: "unavailable", reason: "spawn_content_restart" };
     }
@@ -134,12 +174,12 @@ export async function specialSpawn(choice: string | undefined): Promise<Result> 
         return { status: "unsupported" };
     }
     const position = player.state()?.position;
-    if (game.state().mode !== "play" || !position) return { status: "unavailable" };
+    if (game.state().mode !== "play" || !position) return { status: "unavailable", reason: "player_unavailable" };
 
     const link = actors.list({ type: "Player", limit: 1 })[0];
     if (enemy) {
         if (!link?.rotation) return { status: "unavailable", reason: "player_unavailable" };
-        return spawnEnemies(enemy, position, link.rotation.yaw);
+        return spawnEnemies(id, enemy, position, link.rotation.yaw);
     }
     const yaw = (link?.rotation?.yaw ?? 0) * Math.PI / 180;
     const nearby = (distance: number, height: number, angle = yaw) => ({
@@ -151,15 +191,16 @@ export async function specialSpawn(choice: string | undefined): Promise<Result> 
         return spawnDarkLink(nearby(2.5, 0.15), (link?.rotation?.yaw ?? 0) + 180);
     }
     if (choice === "explosion") {
-        const key = await actors.spawn({ type: ":InstantExplosion", position: nearby(0.65, 0.2) });
-        return { status: key ? "applied" : "refused" };
+        const key = await spawnActor({ type: ":InstantExplosion", position: nearby(0.65, 0.2) });
+        return key ? { status: "applied" } : { status: "refused", retry: true };
     }
 
     const positions = choice === "bomb rain"
         ? Array.from({ length: 10 }, (_, index) => nearby(1.3, 3.5, yaw + index * 2 * Math.PI / 10))
         : [nearby(0.65, 0.2)];
-    const spawned = await Promise.allSettled(positions.map(async point => {
-        const key = await actors.spawn({ type: "Item_Bomb", position: point });
+    return spawnBatch(id, positions.length, async index => {
+        const point = positions[index];
+        const key = await spawnActor({ type: "Item_Bomb", position: point });
         if (!key) return false;
         const bomb = actors.list({ key, limit: 1 })[0];
         let lit = false;
@@ -169,8 +210,5 @@ export async function specialSpawn(choice: string | undefined): Promise<Result> 
         } finally {
             if (!lit) actors.remove(key);
         }
-    }));
-    const count = spawned.filter(result => result.status === "fulfilled" && result.value).length;
-    if (count === positions.length) return { status: "applied" };
-    return count ? { status: "partial", before: positions.length, after: count } : { status: "refused" };
+    });
 }

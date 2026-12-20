@@ -54,18 +54,35 @@ def detect(executable: Path | None) -> int:
     return 0
 
 
-def apply_redeem(event: dict, bridge: LongshotBridge | None) -> dict:
+def prepare_redeem(event: dict, bridge: LongshotBridge | None) -> tuple[dict, tuple[str, dict] | None]:
     if not bridge or event["status"] == "unknown_reward":
-        return event
+        return event, None
     reward = event["reward"]
     action = reward.get("action")
     if action not in SUPPORTED_ACTIONS:
-        return {**event, "status": "unsupported"}
+        return {**event, "status": "unsupported"}, None
     try:
         arguments = effect_arguments(action, reward, event["input"])
     except ValueError as error:
-        return {**event, "status": "invalid_input", "message": str(error)}
-    return {**event, **apply_game_effect(bridge, action, arguments)}
+        return {**event, "status": "invalid_input", "message": str(error)}, None
+    return event, (action, arguments)
+
+
+def apply_redeem(event: dict, bridge: LongshotBridge | None) -> dict:
+    event, effect = prepare_redeem(event, bridge)
+    if bridge is None or effect is None:
+        return event
+    return {**event, **apply_game_effect(bridge, *effect)}
+
+
+async def apply_redeem_async(event: dict, bridge: LongshotBridge | None) -> dict:
+    event, effect = prepare_redeem(event, bridge)
+    if bridge is None or effect is None:
+        return event
+    try:
+        return {**event, **await bridge.apply_effect_async(*effect)}
+    except (RuntimeError, ValueError, OSError) as error:
+        return {**event, "status": "unavailable", "message": str(error)}
 
 
 def apply_game_effect(bridge: LongshotBridge, action: str, arguments: dict) -> dict:
@@ -84,9 +101,9 @@ def listen(store: TwitchConfigStore, bridge: LongshotBridge | None = None) -> in
             print(f"Renseigne {key} dans {store.config_path}.", file=sys.stderr)
             return 2
 
-    def on_redeem(title: str, user_input: str, viewer: str) -> None:
+    async def on_redeem(title: str, user_input: str, viewer: str) -> None:
         event = describe_redeem(config["rewards"], title, user_input, viewer)
-        print(json.dumps(apply_redeem(event, bridge), ensure_ascii=False), flush=True)
+        print(json.dumps(await apply_redeem_async(event, bridge), ensure_ascii=False), flush=True)
 
     error = False
 

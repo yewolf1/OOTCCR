@@ -1,4 +1,4 @@
-export type Result = { status: string; before?: number; after?: number; reason?: string; destination?: string };
+export type Result = { status: string; before?: number; after?: number; reason?: string; destination?: string; retry?: boolean };
 export const QUARTER_HEART = 1;
 
 export function applyQuarterHeart(

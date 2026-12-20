@@ -5,6 +5,7 @@ import player from "longshot/player";
 import { after, now } from "longshot/time";
 import type { Effect } from "./effects.ts";
 import type { Result } from "./health.ts";
+import { spawnActor } from "./spawn-actor.ts";
 
 type Link = ReturnType<typeof actors.list>[number];
 
@@ -46,7 +47,7 @@ export async function applyLinkStatus(choice: string | undefined): Promise<Resul
     const state = player.state();
     const scene = game.state();
     const link = actors.list({ type: "Player", limit: 1 })[0];
-    if (!state?.position || !state.life || !link?.rotation) return { status: "unavailable" };
+    if (!state?.position || !state.life || !link?.rotation) return { status: "unavailable", reason: "player_unavailable" };
     const { x, y, z } = state.position;
     const yaw = link.rotation.yaw * Math.PI / 180;
     const sources = { burn: "Obj_Fire_A_01", shock: "Enemy_Biri", freeze: "Twinrova_Bullet_IceField" };
@@ -58,15 +59,19 @@ export async function applyLinkStatus(choice: string | undefined): Promise<Resul
     });
     let hazard: string | null = null;
     try {
-        hazard = await actors.spawn({
+        hazard = await spawnActor({
             type: sources[choice],
             position: { x: x + Math.sin(yaw) * offset, y: y + (choice === "freeze" ? 0.15 : 0.18), z: z + Math.cos(yaw) * offset },
             ...(choice === "freeze" ? {} : { rotation: { yaw: link.rotation.yaw + 180, pitch: 0, roll: 0 } }),
         });
-        if (!hazard) return { status: "refused" };
-        const deadline = now() + (choice === "freeze" ? 1_600 : 650);
+        if (!hazard) return { status: "refused", retry: true };
+        let remaining = choice === "freeze" ? 16 : 7;
         do {
             await new Promise<void>(resolve => after(0.1, resolve));
+            const current = game.state();
+            if (current.map !== scene.map || current.mode === "title") return { status: "unconfirmed" };
+            if (current.mode !== "play") continue;
+            remaining--;
             if (!hits.has(hazard)) continue;
             const behaviour = actors.info(link.actor)?.behaviour;
             if (choice === "burn" && hits.get(hazard) === "fire") return { status: "applied" };
@@ -78,8 +83,13 @@ export async function applyLinkStatus(choice: string | undefined): Promise<Resul
                 freezeChildMovement();
                 return { status: "applied", reason: "child_freeze_movement" };
             }
-        } while (now() < deadline);
-        return { status: "unconfirmed" };
+        } while (remaining > 0);
+        const current = player.state();
+        const behaviour = actors.info(link.actor)?.behaviour;
+        // A retry is safe only when no hit or change of Link's state was observed.
+        const retry = hits.size === 0 && current?.life === state.life && behaviour === link.behaviour
+            && game.state().map === scene.map && game.state().mode === "play";
+        return { status: "unconfirmed", ...(retry && { retry: true }) };
     } finally {
         damage.off();
         if (hazard) actors.remove(hazard);
@@ -147,7 +157,7 @@ function setInvisible(enabled: boolean): Effect {
                 result: { status: "pending" }, target: 1,
                 read: () => Number(actors.info(actor)?.visible === true),
             }
-            : { status: "queued" };
+            : { status: "unavailable", retry: true };
     }
 
     const link = actors.list({ type: "Player", limit: 1 })[0];

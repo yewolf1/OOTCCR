@@ -1,10 +1,13 @@
 import { has } from "longshot";
+import actors from "longshot/actors";
 import game from "longshot/game";
 import items from "longshot/items";
 import player from "longshot/player";
 import storage from "longshot/storage";
 import { every } from "longshot/time";
 import { applyQuarterHeart, QUARTER_HEART, type Result } from "./health.ts";
+import { isTemporaryLimit } from "./action-retry.ts";
+import { removeFinalCapacity } from "./final-capacity.ts";
 import { giveHeartContainer } from "./heart-container.ts";
 import { changeHeartCapacity } from "./heart-capacity.ts";
 import { acquisitionFlag, CAPACITIES, capacityFor, capacityLimit, heldItem, INVENTORY_SLOTS, type Capacity } from "./inventory.ts";
@@ -52,6 +55,36 @@ const pendingInventoryChanges = new Set<number | Capacity>();
 let swordRequestPending = false;
 const nextPlayFrame = () => new Promise<void>(resolve => game.after(0, () => resolve()));
 const equippedSword = () => game.flags.text("PlayerStatus.EquipWeapon");
+
+export function inventoryResource(action: string, args: Arguments): string {
+    if (action === "upgrade" || action === "inventory_upgrade") {
+        switch (args.name) {
+            case "wallet": return "rupees";
+            case "strength": return "inventory:bomb_bag";
+            case "scale": return "inventory:scale";
+        }
+        if (args.name && CAPACITIES.has(args.name)) return "inventory:" + args.name;
+    }
+    let item: string | undefined;
+    if (action === "ammo") {
+        item = AMMO.get(args.name ?? "");
+    } else if (action === "inventory_edit" || action === "item_toggle") {
+        const slot = args.slot;
+        if (slot !== undefined) {
+            const itemsInSlot = INVENTORY_SLOTS[slot] ?? [];
+            if (itemsInSlot.some(name => name.startsWith("Armor_Child_Mask_"))) return "inventory";
+            item = itemsInSlot[args.variant ?? 0];
+            if (item && !capacityFor(item)) return "inventory:slot:" + slot;
+        }
+    }
+    const capacity = item && capacityFor(item);
+    if (capacity) {
+        for (const [name, candidate] of CAPACITIES) {
+            if (candidate === capacity) return "inventory:" + name;
+        }
+    }
+    return "inventory";
+}
 let swordSaveGeneration = 0;
 storage.save.loaded.on(() => { swordSaveGeneration++; });
 
@@ -64,14 +97,14 @@ async function equipNativeStableSword(age: "child" | "adult", sword: string, id:
         const stock = items.held(sword);
         if (stock == null) return { status: "unavailable" };
         if (stock === 0) {
-            const grant = await items.grant(sword, { count: 1, key: `reward-${id}` });
-            if (grant === "dropped") return { status: "refused" };
+            const grant = await grantItem(sword, 1, id, stock);
+            if (grant.status !== "applied" && grant.status !== "already_applied") return grant;
             await nextPlayFrame();
             if (!sameContext() || !items.held(sword)) return { status: "unconfirmed" };
         }
     }
     const current = equippedSword();
-    if (current == null || !stableHostReady()) return { status: "unavailable" };
+    if (current == null || !stableHostReady()) return { status: "unconfirmed", reason: "sword_equip_unconfirmed" };
     if (current === sword) return { status: "applied" };
     const request = requestStableWrite("SWORD", { before: current, target: sword, age });
     return new Promise(resolve => {
@@ -106,7 +139,7 @@ async function equipStableSword(current: string, sword: string, id: string): Pro
     let applied = false;
     try {
         if (current) {
-            if (!items.remove(current, { count: before })) return { status: "refused" };
+            if (!items.remove(current, { count: before })) return { status: "unavailable", reason: "write_not_accepted" };
             await nextPlayFrame();
             if (!canChange() || equippedSword() || !await setSwordStock(current, before)) {
                 return { status: "unconfirmed", reason: "sword_equip_unconfirmed" };
@@ -115,7 +148,7 @@ async function equipStableSword(current: string, sword: string, id: string): Pro
         if (sword) {
             // The stable game constructs the active weapon when it receives a first copy.
             if (owned && !await setSwordStock(sword, 0)) return { status: "refused" };
-            if (!canChange()) return { status: "unavailable" };
+            if (!canChange()) return { status: "unconfirmed", reason: "sword_equip_unconfirmed" };
             const granted = await items.grant(sword, { count: Math.max(1, owned), key: `reward-${id}` });
             if (granted === "dropped") return { status: "refused" };
             await nextPlayFrame();
@@ -143,26 +176,75 @@ function changeNumber(read: Observation["read"], write: (value: number) => boole
     const before = read();
     if (before == null) return { status: "unavailable" };
     if (before === target) return { status: "already_applied", before, after: before };
-    return observe({ status: write(target) ? "pending" : "unavailable", before }, read, target);
+    const accepted = write(target);
+    return observe({ status: accepted ? "pending" : "unavailable", before, ...(!accepted && { retry: true }) }, read, target);
 }
 
-function killLink(): Result | Observation {
-    return changeNumber(life, () => player.kill(), 0);
-}
-
-function grantItem(item: string, count: number, id: string, before: number): Promise<Result> {
-    return items.grant(item, { count, key: `reward-${id}` }).then(result => {
-        if (result === "dropped") return { status: "refused" };
-        if (result === "known") return { status: "already_applied" };
-        const after = heldItem(item);
-        return { status: after != null && after > before ? "applied" : "unconfirmed", before, after: after ?? undefined };
+async function killLink(): Promise<Result> {
+    const before = life();
+    const map = game.state().map;
+    if (before == null || before <= 0) return { status: "unavailable", reason: "player_unavailable" };
+    return new Promise(resolve => {
+        let frames = 0;
+        let done = false;
+        const finish = (result: Result) => {
+            if (done) return;
+            done = true;
+            died.off();
+            damaged.off();
+            update.off();
+            resolve(result);
+        };
+        const died = actors.died.on(event => {
+            if (event.type === "Player") finish({ status: "applied", before, after: 0 });
+        });
+        const damaged = actors.damaged.on(event => {
+            if (event.type === "Player" && event.life === 0) finish({ status: "applied", before, after: 0 });
+        });
+        const update = game.update.on(() => {
+            const state = game.state();
+            const current = life();
+            if (current === 0) return finish({ status: "applied", before, after: 0 });
+            if (state.map !== map || state.mode === "title") return finish({ status: "unconfirmed", before });
+            if (state.mode !== "play" || current == null) return;
+            if (++frames < 180) return;
+            // Longshot itself retries a lethal hit up to 12 times. Wait for those attempts to finish.
+            finish(current === before
+                ? { status: "unavailable", reason: "write_not_accepted", before }
+                : { status: "unconfirmed", before, after: current });
+        });
+        try {
+            if (!player.kill()) finish({ status: "unavailable", reason: "write_not_accepted", before });
+        } catch (error) {
+            finish(isTemporaryLimit(error)
+                ? { status: "unavailable", reason: "write_not_accepted", before }
+                : { status: "unconfirmed", before });
+        }
     });
+}
+
+async function grantItem(item: string, count: number, id: string, before: number): Promise<Result> {
+    try {
+        const result = await items.grant(item, { count, key: `reward-${id}` });
+        if (result === "dropped") return { status: "refused", retry: true };
+        if (result === "known") return { status: "already_applied" };
+        let after = heldItem(item);
+        for (let frame = 0; frame < 10 && (after == null || after <= before); frame++) {
+            await nextPlayFrame();
+            after = heldItem(item);
+        }
+        return { status: after != null && after > before ? "applied" : "unconfirmed", before, after: after ?? undefined };
+    } catch (error) {
+        if (isTemporaryLimit(error)) return { status: "unavailable", reason: "inventory_change_pending" };
+        throw error;
+    }
 }
 
 function removeItem(item: string, count: number, before: number): Effect {
     if (before === 0) return { status: "already_applied" };
+    const accepted = items.remove(item, { count });
     return observe(
-        { status: items.remove(item, { count }) ? "pending" : "unavailable", before },
+        { status: accepted ? "pending" : "unavailable", before, ...(!accepted && { retry: true }) },
         () => heldItem(item), Math.max(0, before - count),
     );
 }
@@ -194,17 +276,17 @@ async function equipSword(choice: string | undefined, id: string): Promise<Resul
             const count = items.held(sword);
             if (count == null) return { status: "unavailable" };
             if (count === 0 || !nativeAssignment) {
-                const grant = await items.grant(sword, { count: 1, key: `reward-${id}` });
-                if (grant === "dropped") return { status: "refused" };
+                const grant = await grantItem(sword, 1, id, count);
+                if (grant.status !== "applied" && grant.status !== "already_applied") return grant;
                 await nextPlayFrame();
-                if (game.state().age !== age) return { status: "unavailable", reason: "sword_age" };
+                if (game.state().age !== age) return { status: "unconfirmed", reason: "sword_equip_unconfirmed" };
             }
         }
         if (nativeAssignment && equippedSword() !== sword) {
             const assigned = sword ? items.setEquipment("weapon", sword) : items.clearEquipment("weapon");
-            if (!assigned) return { status: "refused" };
+            if (!assigned) return { status: "unavailable", reason: "write_not_accepted" };
             await nextPlayFrame();
-            if (game.state().age !== age) return { status: "unavailable", reason: "sword_age" };
+            if (game.state().age !== age) return { status: "unconfirmed", reason: "sword_equip_unconfirmed" };
         }
         return equippedSword() === sword
             ? { status: "applied" }
@@ -228,7 +310,10 @@ async function ensureBombStrength(id: string): Promise<Result> {
     if (hasStrength()) return { status: "already_applied" };
     const grant = await grantItem(STRENGTH_UPGRADES[0], 1, `${id}-strength`, 0);
     if (hasStrength()) return { status: "applied" };
-    return { status: grant.status === "refused" ? "refused" : "unavailable", reason: "bomb_strength_required" };
+    if (grant.status === "unavailable") return grant;
+    return grant.status === "refused" && grant.retry
+        ? { status: "refused", retry: true, reason: "bomb_strength_required" }
+        : { status: "unconfirmed", reason: "bomb_strength_required" };
 }
 
 async function grantInventoryItem(item: string, id: string, before: number, capacity?: Capacity): Promise<Result> {
@@ -239,7 +324,7 @@ async function grantInventoryItem(item: string, id: string, before: number, capa
         if (limit === null) return { status: "unavailable" };
         if (limit === 0) {
             const bag = await grantItem(capacity.bags[0], 1, `${id}-bag`, 0);
-            if (bag.status === "refused") return bag;
+            if (bag.status === "refused" || bag.status === "unavailable") return bag;
             if (!capacityLimit(capacity)) return { status: "unconfirmed", reason: "ammo_capacity_required" };
         }
     }
@@ -255,15 +340,37 @@ async function grantInventoryItem(item: string, id: string, before: number, capa
 async function removeInventoryAmmo(item: string, flag: string, before: number): Promise<Result> {
     if (before === 0 && game.flags.get(flag) === 0) return { status: "already_applied", before, after: 0 };
     if (before > 0) {
-        if (!items.remove(item, { count: before })) return { status: "unavailable" };
+        if (!items.remove(item, { count: before })) return { status: "unavailable", retry: true };
         await nextPlayFrame();
     }
     if (heldItem(item) !== 0) return { status: "unconfirmed", before };
     if (game.flags.get(flag) !== 0) {
-        if (!game.flags.set(flag, 0)) return { status: "unavailable" };
+        if (!game.flags.set(flag, 0)) return { status: before > 0 ? "unconfirmed" : "unavailable", ...(before === 0 && { retry: true }) };
         await nextPlayFrame();
     }
     return { status: game.flags.get(flag) === 0 && heldItem(item) === 0 ? "applied" : "unconfirmed", before, after: 0 };
+}
+
+async function removeLastBombBag(bag: string, count: number, contents: string[]): Promise<Result> {
+    // The final bag has no capacity. Clear its remaining contents after the game confirms the removal.
+    const status = await removeFinalCapacity(contents, heldItem, async () => {
+        if (!items.remove(bag, { count })) return "unavailable";
+        await nextPlayFrame();
+        return items.held(bag) === 0 ? "applied" : "unconfirmed";
+    }, async (item, stock) => {
+        const flag = acquisitionFlag(item);
+        if (flag && game.flags.has(flag)) {
+            const result = await removeInventoryAmmo(item, flag, stock);
+            return result.status === "applied" || result.status === "already_applied";
+        }
+        if (stock > 0) {
+            if (!items.remove(item, { count: stock })) return false;
+            await nextPlayFrame();
+            return heldItem(item) === 0;
+        }
+        return true;
+    });
+    return { status };
 }
 
 function editInventory(args: Arguments, id: string): Effect {
@@ -288,14 +395,14 @@ function changeUpgrade(args: Arguments, id: string, manual = false): Effect {
     const levels = capacity ? [null, ...capacity.bags] : UPGRADES.get(args.name ?? "");
     if (!levels || typeof args.add !== "boolean") return { status: "invalid_input" };
     const held = levels.map(name => name === null ? 0 : items.held(name));
-    if (held.some(value => value == null)) return { status: "unavailable" };
+    if (held.some(value => value == null)) return { status: "unavailable", retry: true };
     const level = Math.max(0, held.findLastIndex(value => (value ?? 0) > 0));
     if (capacity) {
         if (pendingInventoryChanges.has(capacity)) return { status: "unavailable", reason: "inventory_change_pending" };
         const temporary = INVENTORY_SLOTS.some((names, slot) =>
             names.some(item => capacity.contents.includes(item)) && hasTemporaryRemoval(slot));
         if (temporary && (!args.add || level > 0)) return { status: "unavailable", reason: "temporary_item_removal" };
-        if (!args.add && level === 1) {
+        if (!args.add && level === 1 && args.name !== "bomb_bag") {
             for (const item of capacity.contents) {
                 const count = heldItem(item);
                 if (count == null) return { status: "unavailable" };
@@ -322,19 +429,23 @@ function changeUpgrade(args: Arguments, id: string, manual = false): Effect {
 
     const current = levels[level];
     if (!current) return { status: "already_applied" };
+    if (capacity && args.name === "bomb_bag" && level === 1) {
+        return runInventoryChange(capacity, () => removeLastBombBag(current, held[level] ?? 1, capacity.contents));
+    }
     const previous = levels[level - 1];
     if (!previous || (held[level - 1] ?? 0) > 0) {
         return removeItem(current, held[level] ?? 1, held[level] ?? 1);
     }
     // Let the game give the preceding tier before taking the current one.
-    const downgrade = () => items.grant(previous, { key: `reward-${id}` }).then(async result => {
-        if (result === "dropped") return { status: "refused" };
+    const downgrade = async (): Promise<Result> => {
+        const grant = await grantItem(previous, 1, id, 0);
+        if (grant.status !== "applied" && grant.status !== "already_applied") return grant;
         const oldCount = items.held(current);
         if (oldCount === 0) return { status: "applied" };
-        if (!oldCount || !items.remove(current, { count: oldCount })) return { status: "unavailable" };
+        if (!oldCount || !items.remove(current, { count: oldCount })) return { status: "unconfirmed" };
         await nextPlayFrame();
         return { status: items.held(current) === 0 ? "applied" : "unconfirmed" };
-    });
+    };
     return capacity ? runInventoryChange(capacity, downgrade) : downgrade();
 }
 
@@ -342,7 +453,7 @@ export function applyEffect(action: string, args: Arguments, id: string): Effect
     if (action === "link_special_status" && (args.add === false || args.choice === "hyper enemies")) {
         return applyLinkSpecial(args.choice, args.add);
     }
-    if (action === "special_spawn") return specialSpawn(args.choice);
+    if (action === "special_spawn") return specialSpawn(args.choice, id);
     if (action === "teleport" || action === "teleport_spot") return teleport(args.choice);
     if (action === "teleport_region") return teleport(args.name, true);
     if (game.state().mode !== "play") return { status: "unavailable" };
@@ -374,7 +485,7 @@ export function applyEffect(action: string, args: Arguments, id: string): Effect
             const state = player.state();
             const amount = args.amount;
             if (typeof amount !== "number" || !Number.isInteger(amount)) return { status: "invalid_input" };
-            if (state?.rupees == null || (amount > 0 && state.maxRupees == null)) return { status: "unavailable" };
+            if (state?.rupees == null || (amount > 0 && state.maxRupees == null)) return { status: "unavailable", retry: true };
             const ceiling = amount > 0 ? state.maxRupees ?? 0 : 999;
             const target = Math.max(0, Math.min(ceiling, 999, state.rupees + amount));
             return changeNumber(() => player.state()?.rupees, value => player.set({ rupees: value }), target);
@@ -396,7 +507,7 @@ export function applyEffect(action: string, args: Arguments, id: string): Effect
             if (!item || (args.amount !== 10 && args.amount !== -10)) return { status: "invalid_input" };
             if (isTemporarilyRemoved(item)) return { status: "unavailable", reason: "temporary_item_removal" };
             const before = heldItem(item);
-            if (before == null) return { status: "unavailable" };
+            if (before == null) return { status: "unavailable", retry: true };
             const capacity = capacityFor(item);
             if (!capacity) return { status: "unsupported" };
             if (pendingInventoryChanges.has(capacity)) return { status: "unavailable", reason: "inventory_change_pending" };
@@ -412,7 +523,7 @@ export function applyEffect(action: string, args: Arguments, id: string): Effect
             const item = QUEST.get(args.name ?? "");
             if (!item || typeof args.add !== "boolean") return { status: "invalid_input" };
             const before = items.held(item);
-            if (before == null) return { status: "unavailable" };
+            if (before == null) return { status: "unavailable", retry: true };
             if (args.add) return before > 0 ? { status: "already_applied" } : grantItem(item, 1, id, before);
             return removeItem(item, before, before);
         }

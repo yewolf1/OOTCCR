@@ -9,6 +9,8 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+/longshot_mod/test/*.node.test.mjs
+/tests/test_action_wait.py
 /.archives/
 /OOTCC-PASSATION.md
 /.ootccr-release-*.tmp

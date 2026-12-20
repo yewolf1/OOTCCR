@@ -141,7 +141,7 @@ export async function toggleEquipment(choice: string | undefined, id: string): P
     }
 
     const count = items.held(item);
-    if (count == null) return { status: "unavailable" };
+    if (count == null) return { status: "unavailable", retry: true };
     const lease: Lease = {
         item, slot, count, id, expires: now + DURATION_MS,
         age, equipped: game.flags.text(ASSIGNMENT[slot]),
@@ -164,6 +164,7 @@ export async function toggleEquipment(choice: string | undefined, id: string): P
         if (leases.get(slot) === lease && items.held(item) === count) {
             leases.delete(slot);
             persist();
+            return { status: "unavailable", reason: "equipment_slot_pending" };
         }
         return { status: "unconfirmed" };
     } finally {

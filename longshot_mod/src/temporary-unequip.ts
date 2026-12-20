@@ -253,7 +253,7 @@ export function hasUnequippedSlots(age: Age): boolean {
 }
 
 async function unequipStable(age: Age, previous: Snapshot | undefined): Promise<Result> {
-    if (!stableHostReady()) return { status: "unavailable", reason: "native_equipment_build" };
+    if (!stableHostReady()) return { status: "unavailable", reason: "inventory_change_pending" };
     if (stableWrite || recoverStableSave) return { status: "unavailable", reason: "inventory_change_pending" };
     const before = readStable();
     if (!before) return { status: "unavailable" };
@@ -270,14 +270,16 @@ async function unequipStable(age: Age, previous: Snapshot | undefined): Promise<
     } finally {
         if (snapshots.get(age) === snapshot) {
             // An interrupted write also goes through restoration of the original snapshot.
-            snapshot.expiresAt = Date.now() + (applied ? DURATION_MS : 0);
+            snapshot.expiresAt = Date.now() + DURATION_MS;
             persist();
         }
     }
-    return { status: applied ? "applied" : "unconfirmed", reason: "slots_unequipped" };
+    return applied
+        ? { status: "applied", reason: "slots_unequipped" }
+        : { status: "unavailable", reason: "inventory_change_pending" };
 }
 
-export function unequipAllSlots(): Result | Promise<Result> {
+export async function unequipAllSlots(): Promise<Result> {
     if (!isStable && !has("items.clearEquipment")) return { status: "unavailable", reason: "native_equipment_build" };
     const { age } = game.state();
     if (!age) return { status: "unavailable" };
@@ -298,14 +300,19 @@ export function unequipAllSlots(): Result | Promise<Result> {
     trackSaves();
     snapshots.set(age, { age, assignments: previous?.assignments ?? assignments, expiresAt: time + DURATION_MS });
     persist();
-    const cleared = assignments.filter(({ slot, worn }) => {
+    assignments.forEach(({ slot, item, worn }) => {
+        if (!item && !worn) return;
         if (slot !== "weapon" && worn && !items.setEquipmentWorn(slot, false)) return false;
         return items.clearEquipment(slot);
-    }).length;
-    return {
-        status: cleared === slots.length ? "applied" : "partial",
-        reason: "slots_unequipped",
-        before: slots.length,
-        after: cleared,
-    };
+    });
+    for (let frame = 0; frame < 3; frame++) {
+        await new Promise<void>(resolve => game.after(0, () => resolve()));
+        if (game.state().age !== age) return { status: "unconfirmed", reason: "slots_unequipped" };
+        if (slots.every(slot => !game.flags.text(SLOTS[slot]) &&
+            (slot === "weapon" || items.equipmentWorn(slot) === false))) {
+            return { status: "applied", reason: "slots_unequipped" };
+        }
+    }
+    // The saved snapshot preserves the original equipment while the remaining slots are retried.
+    return { status: "unavailable", reason: "inventory_change_pending" };
 }

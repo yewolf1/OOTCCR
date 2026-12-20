@@ -1,4 +1,4 @@
-# OOTCCR 1.1.0
+# OOTCCR 1.2.0
 
 OOTCCR relie les récompenses Twitch aux effets d’Ocarina of Time sur Longshot. L’application Windows inclut le mod OOTCCR, un guide de connexion Twitch et un simulateur de récompenses.
 

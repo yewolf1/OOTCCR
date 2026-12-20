@@ -4,6 +4,7 @@ import { info } from "longshot/log";
 import player from "longshot/player";
 import { now } from "longshot/time";
 import type { Result } from "./health.ts";
+import { spawnActor } from "./spawn-actor.ts";
 
 const WAVE_DURATION = 2_500;
 const WAVE_INTERVAL = 350;
@@ -24,7 +25,7 @@ export async function startCuccoRaid(choice: string | undefined): Promise<Result
     const state = game.state();
     const link = player.state();
     if (state.mode !== "play" || !state.map || !link?.life || !link.position) {
-        return { status: "unavailable" };
+        return { status: "unavailable", reason: "player_unavailable" };
     }
 
     raidActive = true;
@@ -54,12 +55,13 @@ export async function startCuccoRaid(choice: string | undefined): Promise<Result
         nextWaveAt = Infinity;
         let key: string | null;
         try {
-            key = await actors.spawn({
+            key = await spawnActor({
                 type: ":RaidingCucco",
                 position: { x: position.x + 0.85, y: position.y + 0.15, z: position.z + 0.18 },
             });
-        } catch {
-            key = null;
+        } catch (error) {
+            stop("spawn_failed");
+            throw error;
         }
         if (!active || wave !== next) {
             if (key) actors.remove(key);
@@ -138,10 +140,10 @@ export async function startCuccoRaid(choice: string | undefined): Promise<Result
             wave = undefined;
             nextWaveAt = time + WAVE_INTERVAL;
         }
-        if (time >= nextWaveAt) void launchWave(current.map, position);
+        if (time >= nextWaveAt) void launchWave(current.map, position).catch(() => undefined);
     });
 
     return await launchWave(state.map, link.position)
         ? { status: "applied", reason: "cucco_raid_started" }
-        : { status: "refused" };
+        : { status: "refused", retry: true };
 }

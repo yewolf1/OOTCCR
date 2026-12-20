@@ -1,7 +1,7 @@
 import { text } from "longshot/files";
 import game from "longshot/game";
 import player from "longshot/player";
-import { after, now } from "longshot/time";
+import { now } from "longshot/time";
 import world from "longshot/world";
 import type { Result } from "./health.ts";
 
@@ -28,25 +28,55 @@ const distance = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.
 const sameMap = (a: string | null, b: string) => a?.replace(/_Alternative$/, "") === b;
 const toPosition = ([x, y, z]: Coordinates): Vec3 => ({ x, y, z });
 
-function reachPosition(map: string, target: Vec3, water: boolean, changedMap: boolean): Promise<boolean> {
+function reachPosition(map: string, target: Vec3 | undefined, water: boolean, changedMap: boolean,
+    sameMapTravelFrom?: Vec3 | null): Promise<boolean> {
     return new Promise(resolve => {
         let readySince: number | undefined;
         let arrivedSince: number | undefined;
+        let awaySince: number | undefined;
+        let transitionWaitSince: number | undefined;
+        let sawTransition = sameMapTravelFrom === undefined;
         let retryAt = 0;
         let moves = 0;
+        let sawMap = false;
         const finish = (arrived: boolean) => {
             watch.off();
-            deadline.off();
             resolve(arrived);
         };
         const watch = game.update.on(() => {
             const state = game.state();
             const time = now();
             const position = player.state()?.position;
-            const horizontalDistance = position ? Math.hypot(position.x - target.x, position.z - target.z) : Infinity;
+            if (state.mode === "loading" || state.mode === "movie" ||
+                (sameMapTravelFrom && position && distance(position, sameMapTravelFrom) >= 3)) sawTransition = true;
+            if (!sawTransition) {
+                if (state.mode === "title") { finish(false); return; }
+                if (state.mode === "play") {
+                    transitionWaitSince ??= time;
+                    if (time - transitionWaitSince >= 30_000) { finish(false); return; }
+                } else {
+                    transitionWaitSince = undefined;
+                }
+                return;
+            }
+            const horizontalDistance = position && target ? Math.hypot(position.x - target.x, position.z - target.z) : Infinity;
+            if (state.mode === "play" && sameMap(state.map, map)) sawMap = true;
+            else if (state.mode === "title" || (state.mode === "play" && sawMap)) {
+                finish(false);
+                return;
+            }
+            if (state.mode === "play" && !sameMap(state.map, map)) {
+                awaySince ??= time;
+                if (time - awaySince >= 30_000) {
+                    finish(false);
+                    return;
+                }
+            } else {
+                awaySince = undefined;
+            }
             if (arrivedSince !== undefined) {
                 if (time - arrivedSince < 1_500) return;
-                if (sameMap(state.map, map) && horizontalDistance < 12) {
+                if (state.mode === "play" && position && sameMap(state.map, map) && (!target || horizontalDistance < 12)) {
                     finish(true);
                     return;
                 }
@@ -60,6 +90,10 @@ function reachPosition(map: string, target: Vec3, water: boolean, changedMap: bo
             }
             readySince ??= time;
             if (time - readySince < (changedMap ? 2_000 : 500)) return;
+            if (!target) {
+                arrivedSince = time;
+                return;
+            }
             // The Lake Hylia passage can leave Link on the lakebed or at the surface.
             const reached = water
                 ? horizontalDistance < 1 && Math.abs(position.y - target.y) < 4
@@ -73,12 +107,10 @@ function reachPosition(map: string, target: Vec3, water: boolean, changedMap: bo
                     finish(false);
                     return;
                 }
-                player.setPosition(target);
-                moves++;
+                if (player.setPosition(target)) moves++;
                 retryAt = time + 1_000;
             }
         });
-        const deadline = after(25, () => finish(false));
     });
 }
 
@@ -119,12 +151,18 @@ export async function teleport(choice: string | undefined, byRegion = false): Pr
         const targetMap = mapForAge(map);
         if (!targetMap) return { status: "unsupported" };
         const changedMap = !sameMap(current.map, targetMap);
+        let sameMapTravelFrom: Vec3 | null | undefined;
         if (!target || changedMap) {
             const arrival = await world.travel(map);
-            if (!arrival.done) return { status: "unavailable", reason: arrival.why ?? undefined };
+            if (!arrival.done) {
+                const why = arrival.why ?? undefined;
+                const retry = !!why && (why.includes("not taken") || why.includes("did not take"));
+                return { status: "unavailable", reason: why, ...(retry && { retry: true }) };
+            }
+            if (!target && !changedMap) sameMapTravelFrom = player.state()?.position ?? null;
         }
-        if (target && !await reachPosition(targetMap, target, spot?.water === true, changedMap)) {
-            return { status: "unconfirmed" };
+        if (!await reachPosition(targetMap, target, spot?.water === true, changedMap, sameMapTravelFrom)) {
+            return { status: "unconfirmed", reason: "teleport_arrival_unconfirmed" };
         }
         nextTravel = now() + 10_000;
         const destination = spot && (spot.song ? spot.label : `${spot.group} · ${spot.label}`);

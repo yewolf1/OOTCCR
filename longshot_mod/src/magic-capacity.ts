@@ -25,7 +25,7 @@ export function changeMagicCapacity(choice: string | undefined): Effect {
     if (target === undefined) return { status: "invalid_input" };
     if (choice === "none" && !disabled && before === 0) return { status: "already_applied", before, after: 0 };
     const current = game.flags.get(MAGIC);
-    if (before !== target && !game.flags.set(MAGIC_MAX, target)) return { status: "unavailable" };
+    if (before !== target && !game.flags.set(MAGIC_MAX, target)) return { status: "unavailable", retry: true };
     if (current > target) game.flags.set(MAGIC, target);
 
     if (choice === "none") {

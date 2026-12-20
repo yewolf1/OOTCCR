@@ -144,11 +144,11 @@ function writeCapacity(before: number, base: number, effects: TemporaryHeart[]):
     trackHeartSaves();
     const target = targetFor(base, effects);
     if (stable && target !== before) {
-        if (!hostReady() || writing) return { status: "unavailable", reason: "heart_capacity_build" };
+        if (!hostReady() || writing) return { status: "unavailable", reason: "inventory_change_pending" };
         knownSlots ??= slotTimes();
         return writeStable(before, target, base, effects);
     }
-    if (target !== before && !player.set({ maxLife: target })) return { status: "unavailable" };
+    if (target !== before && !player.set({ maxLife: target })) return { status: "unavailable", retry: true };
     commitCapacity(target, base, effects);
     return target === before
         ? { status: "applied", before, after: target }
@@ -156,7 +156,8 @@ function writeCapacity(before: number, base: number, effects: TemporaryHeart[]):
 }
 
 export function changeHeartCapacity(choice: string | undefined, permanent: boolean): Effect {
-    if (!supported || (stable && (!hostReady() || writing))) return { status: "unavailable", reason: "heart_capacity_build" };
+    if (!supported) return { status: "unavailable", reason: "heart_capacity_build" };
+    if (stable && (!hostReady() || writing)) return { status: "unavailable", reason: "inventory_change_pending" };
     const state = player.state();
     if (!state?.life || !state.maxLife) return { status: "unavailable" };
 

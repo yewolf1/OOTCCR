@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from twitchAPI.eventsub.websocket import EventSubWebsocket
 from twitchAPI.helper import first
@@ -22,7 +22,7 @@ class TwitchBridgeClient:
         config_loader: Callable[[], dict[str, Any]],
         tokens_loader: Callable[[], dict[str, Any] | None],
         tokens_saver: Callable[[dict[str, Any]], None],
-        on_redeem: Callable[[str, str, str], None],
+        on_redeem: Callable[[str, str, str], Awaitable[None]],
         on_status: Callable[[str], None],
     ) -> None:
         self._config_loader = config_loader
@@ -138,7 +138,7 @@ class TwitchBridgeClient:
                 title = payload.get('reward', {}).get('title', '')
                 user_input = payload.get('user_input', '')
                 user_name = payload.get('user_name') or payload.get('user_login') or ''
-            await asyncio.to_thread(self._on_redeem, title, user_input, user_name)
+            await self._on_redeem(title, user_input, user_name)
 
         try:
             eventsub.start()

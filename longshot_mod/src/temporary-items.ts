@@ -8,6 +8,7 @@ import storage from "longshot/storage";
 import type { Result } from "./health.ts";
 import type { Observation } from "./effects.ts";
 import { acquisitionFlag, BOTTLES, capacityFor, capacityLimit, FIRST_BOTTLE_SLOT, heldItem, INVENTORY_SLOTS } from "./inventory.ts";
+import { shouldBlockOcarina } from "./temporary-item-input.ts";
 
 const PREFIX = "temporary-item-";
 const RECOVERY_KEY = "temporary-item-saves";
@@ -43,7 +44,6 @@ let repairingBottle = false;
 let returningBottlePickup = false;
 let useFilter: ReturnType<typeof input.pad.intercept> | undefined;
 let blockedItemFrame = -1;
-let blockedOcarinaFrame = -1;
 let blockedPickupFrame = -1;
 
 function savedSlots() {
@@ -60,7 +60,7 @@ function loadRemovals(): void {
     restoring.clear();
     warned.clear();
     lastClearFrames.clear();
-    blockedItemFrame = blockedOcarinaFrame = blockedPickupFrame = -1;
+    blockedItemFrame = blockedPickupFrame = -1;
     useFilter?.off();
     useFilter = undefined;
     knownSlots = undefined;
@@ -124,7 +124,9 @@ function ensureUseFilter(): void {
     useFilter ??= input.pad.intercept(draft => {
         const buttons = { ...draft.buttons };
         if (repairingBottle || draft.frame <= blockedItemFrame) buttons.zr = false;
-        if (draft.frame <= blockedOcarinaFrame) buttons.dpadLeft = false;
+        if (shouldBlockOcarina(game.state().mode, removals.get(OCARINA_SLOT)?.expires, Date.now())) {
+            buttons.dpadLeft = false;
+        }
         if (draft.frame <= blockedPickupFrame) buttons.a = false;
         draft.buttons = buttons;
     });
@@ -148,7 +150,7 @@ function toggleBottle(slot: number, bottle: Bottle, previous: Removal | undefine
     const valid = game.flags.get(bottle.valid);
     const stock = game.flags.get(bottle.stock);
     const content = game.flags.enumValue(bottle.content);
-    if (valid == null || stock == null || content == null) return { status: "unavailable" };
+    if (valid == null || stock == null || content == null) return { status: "unavailable", retry: true };
     if (!previous && (valid === 0 || stock === 0)) return { status: "unavailable", reason: "item_not_owned" };
     if (repairingBottle || returningBottlePickup) return { status: "unavailable", reason: "inventory_change_pending" };
     const removal = { originals: [], bottle: previous?.bottle ?? { content, stock }, expires: now + DURATION_MS, id };
@@ -159,7 +161,7 @@ function toggleBottle(slot: number, bottle: Bottle, previous: Removal | undefine
         if (previous) storage.save.set(PREFIX + slot, previous);
         else storage.save.remove(PREFIX + slot);
         warnOnce(removal, error);
-        return { status: "unavailable" };
+        return { status: "unavailable", retry: true };
     }
     removals.set(slot, removal);
     if (previous) warned.delete(previous);
@@ -212,8 +214,7 @@ function clearSlot(slot: number, removal: Removal): void {
         lastClearFrames.set(slot, frame);
         // A pickup can appear while a remove or a flag write is still being applied.
         try {
-            if (slot === OCARINA_SLOT) blockedOcarinaFrame = frame + 1;
-            else blockedItemFrame = frame + 1;
+            if (slot !== OCARINA_SLOT) blockedItemFrame = frame + 1;
             ensureUseFilter();
         } catch (error) {
             warnOnce(removal, error);
@@ -235,12 +236,21 @@ function clearSlot(slot: number, removal: Removal): void {
 export function updateTemporaryItems(): void {
     if (!removals.size && !useFilter) return;
     const { frame, mode } = game.state();
-    if (useFilter && !repairingBottle && frame > Math.max(blockedItemFrame, blockedOcarinaFrame, blockedPickupFrame)) {
+    const now = Date.now();
+    const ocarinaBlocked = shouldBlockOcarina(mode, removals.get(OCARINA_SLOT)?.expires, now);
+    if (ocarinaBlocked && !useFilter) {
+        try {
+            ensureUseFilter();
+        } catch (error) {
+            const removal = removals.get(OCARINA_SLOT);
+            if (removal) warnOnce(removal, error);
+        }
+    }
+    if (useFilter && !ocarinaBlocked && !repairingBottle && frame > Math.max(blockedItemFrame, blockedPickupFrame)) {
         useFilter.off();
         useFilter = undefined;
     }
     if (mode !== "play") return;
-    const now = Date.now();
     guardGroundItems(frame, now);
     for (const [slot, removal] of removals) {
         if (now >= removal.expires) continue;
@@ -277,11 +287,11 @@ export function toggleItem(slot: number | undefined, id: string): Result | Obser
     if (storage.save.slot() == null) return { status: "unavailable", reason: "save_slot_required" };
     const previous = removals.get(slot);
     const now = Date.now();
-    if (previous && now >= previous.expires) return { status: "queued" };
+    if (previous && now >= previous.expires) return { status: "unavailable", reason: "inventory_change_pending" };
     const bottle = bottleAt(slot);
     if (bottle) return toggleBottle(slot, bottle, previous, id, now);
     const contents = readSlot(slot);
-    if (!contents) return { status: "unavailable" };
+    if (!contents) return { status: "unavailable", retry: true };
     if (!previous && !contents.length) return { status: "unavailable", reason: "item_not_owned" };
     const removal = { originals: previous?.originals ?? contents, expires: now + DURATION_MS, id };
     storage.save.set(PREFIX + slot, removal);
@@ -290,7 +300,7 @@ export function toggleItem(slot: number | undefined, id: string): Result | Obser
     if (!contents.length) return { status: "applied" };
     clearSlot(slot, removal);
     return {
-        result: { status: "pending", before: contents.reduce((total, entry) => total + entry.count, 0) },
+        result: { status: "pending", before: contents.reduce((total, entry) => total + Math.max(entry.count, 1), 0) },
         read: () => readSlot(slot)?.reduce((total, entry) => total + Math.max(entry.count, 1), 0),
         target: 0,
     };
